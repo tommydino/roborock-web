@@ -6,6 +6,7 @@ real rooms and modes; nothing runs until the person presses Run in the browser.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -281,7 +282,7 @@ def register_ai_routes(app: FastAPI, get_controller: Callable[[str], Awaitable[A
         ctx, status, rooms = await _context(c)
         client = make_client()
         prompt = f"Context:\n{json.dumps(ctx)}\n\nRequest: {text}"
-        raw = ask_claude(client, PLAN_SYSTEM, prompt, "low", PLAN_SCHEMA)
+        raw = await asyncio.to_thread(ask_claude, client, PLAN_SYSTEM, prompt, "low", PLAN_SCHEMA)
         try:
             data = json.loads(raw)
         except ValueError:
@@ -311,5 +312,5 @@ def register_ai_routes(app: FastAPI, get_controller: Callable[[str], Awaitable[A
             }
             ask = "Explain this cleaning run."
         prompt = f"{ask}\n{json.dumps(what)}\n\nHome context:\n{json.dumps({'rooms': ctx['rooms'], 'status': ctx['status']})}"
-        say = ask_claude(make_client(), EXPLAIN_SYSTEM, prompt, "medium")
+        say = await asyncio.to_thread(ask_claude, make_client(), EXPLAIN_SYSTEM, prompt, "medium")
         return {"say": say.strip()}
