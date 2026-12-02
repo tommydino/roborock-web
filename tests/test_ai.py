@@ -52,7 +52,7 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(ai, "KEY_FILE", tmp_path / "anthropic.json")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     from server import create_app
-    with TestClient(create_app(demo=True)) as c:
+    with TestClient(create_app(demo=True), base_url="http://localhost") as c:
         yield c
 
 

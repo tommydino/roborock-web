@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import shutil
 import sys
 import threading
 import webbrowser
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -32,6 +34,57 @@ from ai import register_ai_routes
 ROOT = Path(__file__).parent
 STATIC = ROOT / "static"
 BUNDLE = STATIC / "dist" / "main.js"  # built from web/*.ts by `npm run build`
+
+
+def _allowed_host(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    if host in {h.strip().lower() for h in os.environ.get("ROBOROCK_WEB_HOSTS", "").split(",") if h.strip()}:
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _request_host(value: str) -> str | None:
+    if not value or any(char in value for char in ("@", "/", "\\", " ", "\t")):
+        return None
+    try:
+        return urlsplit(f"http://{value}").hostname
+    except ValueError:
+        return None
+
+
+def _same_origin(request: Request, origin: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+        origin_host = parsed.hostname
+        return (
+            parsed.scheme == request.url.scheme
+            and origin_host is not None
+            and origin_host.lower().rstrip(".") == request.url.hostname.lower().rstrip(".")
+            and (parsed.port or (443 if parsed.scheme == "https" else 80))
+            == (request.url.port or (443 if request.url.scheme == "https" else 80))
+        )
+    except ValueError:
+        return False
+
+
+def secure_data_dir(path: Path) -> None:
+    """Restrict existing and future app data, including the robot's local key."""
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o700)
+        for item in path.iterdir():
+            if item.is_file() and not item.is_symlink():
+                os.chmod(item, 0o600)
+    except OSError as err:
+        logging.getLogger(__name__).warning("Could not restrict app data permissions: %s", err)
 
 
 def persistent_data_dir(root: Path) -> Path:
@@ -61,7 +114,7 @@ def persistent_data_dir(root: Path) -> Path:
         except OSError:
             continue
 
-    data_dir.mkdir(parents=True, exist_ok=True)
+    secure_data_dir(data_dir)
     session_file = data_dir / "session.json"
     if not session_file.exists():
         target = data_dir.resolve()
@@ -91,12 +144,7 @@ def persistent_data_dir(root: Path) -> Path:
                 except OSError as err:
                     logging.getLogger(__name__).warning("Could not migrate app data from %s: %s", source, err)
 
-    session_file = data_dir / "session.json"
-    if session_file.exists():
-        try:
-            os.chmod(session_file, 0o600)
-        except OSError as err:
-            logging.getLogger(__name__).warning("Could not restrict permissions on the saved session: %s", err)
+    secure_data_dir(data_dir)
     return data_dir
 
 
@@ -136,6 +184,16 @@ def create_app(demo: bool, data_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Roborock", lifespan=lifespan, docs_url=None, redoc_url=None)
     # Mostly for opening it from another device: the script and map data shrink to about a third.
     app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)
+
+    @app.middleware("http")
+    async def same_site_only(request: Request, call_next):
+        host = _request_host(request.headers.get("host", ""))
+        if not host or not _allowed_host(host):
+            return JSONResponse({"detail": "Unknown host name"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request, origin):
+            return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+        return await call_next(request)
 
     @app.middleware("http")
     async def revalidate_static(request: Request, call_next):
@@ -310,6 +368,8 @@ def main() -> None:
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if os.name != "nt":
+        os.umask(0o077)
     data_dir = None if args.demo else persistent_data_dir(ROOT)
     if not args.demo:
         # Keep a small diagnostic log alongside persistent local app data.
