@@ -13,3 +13,4 @@ __pycache__/
 # Node toolchain and the built UI (npm run build)
 node_modules/
 static/dist/
+static/.dist-new/
