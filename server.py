@@ -7,14 +7,18 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import ipaddress
 import json
 import logging
 import os
+import secrets
 import shutil
+import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
@@ -34,6 +38,9 @@ from ai import register_ai_routes
 ROOT = Path(__file__).parent
 STATIC = ROOT / "static"
 BUNDLE = STATIC / "dist" / "main.js"  # built from web/*.ts by `npm run build`
+BOOT = secrets.token_hex(8)
+_RESTARTABLE = False
+_fingerprint: tuple[float, str] | None = None
 
 
 def _allowed_host(host: str) -> bool:
@@ -148,12 +155,16 @@ def persistent_data_dir(root: Path) -> Path:
     return data_dir
 
 
-def code_fingerprint() -> str:
-    """Hash of the app's Python files, to notice updates made after the server started."""
-    h = hashlib.sha1()
-    for f in sorted(ROOT.glob("*.py")):
-        h.update(f.read_bytes())
-    return h.hexdigest()
+def code_fingerprint(max_age: float = 5.0) -> str:
+    """Hash Python sources, caching repeated status checks briefly."""
+    global _fingerprint
+    now = time.monotonic()
+    if _fingerprint is None or now - _fingerprint[0] >= max_age:
+        h = hashlib.sha1()
+        for f in sorted(ROOT.glob("*.py")):
+            h.update(f.read_bytes())
+        _fingerprint = (now, h.hexdigest())
+    return _fingerprint[1]
 
 
 def ui_outdated() -> bool:
@@ -165,7 +176,7 @@ def ui_outdated() -> bool:
 
 
 def create_app(demo: bool, data_dir: Path | None = None) -> FastAPI:
-    started_with = code_fingerprint()
+    started_with = code_fingerprint(max_age=0)
     if demo:
         from demo import DemoService
 
@@ -218,13 +229,14 @@ def create_app(demo: bool, data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(404, "Robot not found") from None
 
     register_ai_routes(app, ctrl)
+    register_restart_routes(app, service)
 
     @app.get("/api/auth")
     async def auth():
         # The UI files are always served fresh, but Python changes need a restart
         # and TypeScript changes need a rebuild (start.command does both).
         outdated = code_fingerprint() != started_with or ui_outdated()
-        return {**service.auth_state(), "restart_needed": outdated}
+        return {**service.auth_state(), "restart_needed": outdated, "boot": BOOT}
 
     @app.post("/api/auth/code")
     async def request_code(email: str = Body(..., embed=True), send: bool = Body(True, embed=True)):
@@ -367,6 +379,8 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="don't open the browser on start")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
+    global _RESTARTABLE
+    _RESTARTABLE = True
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if os.name != "nt":
         os.umask(0o077)
@@ -381,6 +395,81 @@ def main() -> None:
     if not args.no_browser:
         threading.Timer(1.2, webbrowser.open, [url]).start()
     uvicorn.run(create_app(args.demo, data_dir), host=args.host, port=args.port, log_level="warning")
+
+
+def _is_loopback(addr: str | None) -> bool:
+    try:
+        ip = ipaddress.ip_address((addr or "").split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def _npm() -> str | None:
+    found = shutil.which("npm")
+    if found:
+        return found
+    return next((p for p in ("/opt/homebrew/bin/npm", "/usr/local/bin/npm") if os.access(p, os.X_OK)), None)
+
+
+def build_ui() -> bool:
+    """Build the interface before restarting, if Node.js is available."""
+    npm = _npm()
+    if not npm:
+        return False
+    env = {**os.environ, "PATH": f"{Path(npm).parent}{os.pathsep}{os.environ.get('PATH', '')}"}
+    if not (ROOT / "node_modules").is_dir():
+        subprocess.run([npm, "ci", "--silent"], cwd=ROOT, env=env, check=True, capture_output=True, timeout=600)
+    subprocess.run([npm, "run", "--silent", "build"], cwd=ROOT, env=env, check=True, capture_output=True, timeout=180)
+    return True
+
+
+def restart_process() -> None:
+    args = [str(Path(__file__).resolve()), *sys.argv[1:]]
+    if "--no-browser" not in args:
+        args.append("--no-browser")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, *args])
+
+
+def register_restart_routes(app: FastAPI, service: Any) -> None:
+    pending: dict[str, Any] = {"busy": False, "task": None}
+
+    async def restart_soon() -> None:
+        await asyncio.sleep(0.4)
+        try:
+            await asyncio.wait_for(service.stop(), 10)
+        except Exception as err:
+            logging.getLogger(__name__).warning("Stopping before restart failed: %s", err)
+        restart_process()
+
+    @app.post("/api/restart")
+    async def restart(request: Request):
+        if not _is_loopback(request.client.host if request.client else None):
+            raise HTTPException(403, "Restart it on the computer it runs on.")
+        if not _RESTARTABLE:
+            raise HTTPException(409, "This server cannot restart itself. Start it again by hand.")
+        if pending["busy"]:
+            raise HTTPException(409, "Already restarting.")
+        pending["busy"] = True
+        try:
+            built = await asyncio.to_thread(build_ui)
+            if not built and ui_outdated():
+                raise HTTPException(409, "Node.js is needed to build the updated interface. Start it again by hand.")
+        except HTTPException:
+            pending["busy"] = False
+            raise
+        except (OSError, subprocess.SubprocessError) as err:
+            pending["busy"] = False
+            logging.getLogger(__name__).warning("Building the interface failed: %s", err)
+            raise HTTPException(500, "Building the interface failed. Run npm run build to see why.") from None
+        pending["task"] = asyncio.create_task(restart_soon())
+        return {"ok": True, "built": built, "boot": BOOT}
 
 
 if __name__ == "__main__":
