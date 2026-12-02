@@ -165,6 +165,7 @@ export interface Auth {
   connecting: boolean;
   error: string | null;
   restart_needed?: boolean;
+  boot?: string;
 }
 
 export interface Device {
