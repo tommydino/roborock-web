@@ -1029,6 +1029,9 @@ input[type="time"], .field { width: 100%; height: 40px; margin-top: 4px; padding
 .update-banner code { font-size: 12.5px; background: var(--surface); padding: 1px 5px; border-radius: 6px; }
 .update-banner button { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: var(--muted); flex: none; }
 .update-banner button:hover { background: var(--surface); }
+.update-banner .update-restart { width: auto; padding: 0 12px; display: inline-flex; align-items: center; background: var(--primary); color: var(--primary-ink); font-weight: 600; white-space: nowrap; }
+.update-banner .update-restart:hover:not(:disabled) { background: var(--primary-hover); }
+.update-banner .update-restart:disabled { opacity: 0.7; }
 
 .links-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; font-size: 12.5px; color: var(--text); }
 .links-line .sep { color: var(--faint); margin: 0 2px; }

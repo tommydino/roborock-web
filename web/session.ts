@@ -32,7 +32,54 @@ export async function refreshAuth(): Promise<void> {
 
 // Python changes only take effect after a restart; say so instead of failing quietly.
 export function checkForUpdate(auth: Auth | null): void {
-  if (auth?.restart_needed && !S.updateDismissed) $("#update-banner").hidden = false;
+  if (!auth?.restart_needed || S.updateDismissed) return;
+  const banner = $("#update-banner");
+  if (!banner.hidden) return;
+  const local = ["localhost", "127.0.0.1", "::1"].includes(location.hostname);
+  $("#update-restart").hidden = !local;
+  $("#update-manual").hidden = local;
+  banner.hidden = false;
+}
+
+$("#update-restart").addEventListener("click", () => { void restartNow(); });
+
+async function restartNow(): Promise<void> {
+  const btn = $<HTMLButtonElement>("#update-restart");
+  const msg = $("#update-msg");
+  const before = msg.innerHTML;
+  busyBtn(btn, true);
+  msg.textContent = "Restarting…";
+  let boot: string | undefined;
+  try {
+    ({ boot } = await api<{ ok: boolean; boot?: string }>("/api/restart", { method: "POST" }));
+  } catch (err) {
+    msg.innerHTML = before;
+    busyBtn(btn, false);
+    toast(errorMessage(err), true);
+    return;
+  }
+  if (await serverBack(boot)) {
+    location.reload();
+    return;
+  }
+  msg.textContent = "The app didn't come back. Open start.command to start it again.";
+  btn.hidden = true;
+}
+
+async function serverBack(oldBoot: string | undefined): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < 90_000) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    try {
+      const response = await fetch("/api/auth", { cache: "no-store" });
+      if (!response.ok) continue;
+      const auth = (await response.json()) as Auth;
+      if (auth.boot && auth.boot !== oldBoot) return true;
+    } catch {
+      // The server is expected to disconnect during restart.
+    }
+  }
+  return false;
 }
 
 function showLogin(): void {
